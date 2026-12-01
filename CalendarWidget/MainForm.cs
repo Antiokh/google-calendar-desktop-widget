@@ -1120,6 +1120,7 @@ public class MainForm : Form
     private async void AttachToDesktop()
     {
         if (attachedToDesktop || !isClickThrough || !settings.BehindDesktopIcons ||
+            pendingInteractiveDetach || pendingWallpaperDetach ||
             desktopDiscoveryInFlight || Environment.TickCount64 < nextDesktopDiscoveryAt ||
             IsDisposed || Disposing || !IsHandleCreated)
             return;
@@ -1129,13 +1130,15 @@ public class MainForm : Form
         {
             IntPtr workerW = await Task.Run(NativeMethods.FindDesktopWorkerW);
             if (IsDisposed || Disposing || !IsHandleCreated ||
-                attachedToDesktop || !isClickThrough || !settings.BehindDesktopIcons)
+                attachedToDesktop || !isClickThrough || !settings.BehindDesktopIcons ||
+                pendingInteractiveDetach || pendingWallpaperDetach)
                 return;
 
-            if (!NativeMethods.IsWorkerW(workerW))
+            if (!NativeMethods.IsUsableWorkerW(workerW))
             {
-                // Explorer unavailable or recycled the candidate before the
-                // discovery completed. Leave the tray responsive and retry later.
+                // The candidate may have disappeared or become hidden while
+                // discovery was running. Keep the passive top-level fallback.
+                NativeMethods.PlacePassiveAboveDesktop(Handle, onlyIfHidden: true);
                 RecordDesktopDiscoveryFailure();
                 return;
             }
@@ -1183,7 +1186,8 @@ public class MainForm : Form
     private bool AttachToWorkerW(IntPtr workerW)
     {
         if (attachedToDesktop || !isClickThrough || !settings.BehindDesktopIcons ||
-            !NativeMethods.IsWorkerW(workerW))
+            pendingInteractiveDetach || pendingWallpaperDetach ||
+            !NativeMethods.IsUsableWorkerW(workerW))
             return false;
 
         int generation = ++reparentGeneration;
@@ -1263,7 +1267,7 @@ public class MainForm : Form
                         return;
                     UpdateWallpaperZoom();
                     var p2 = boundsBeforeAttach.Location;
-                    if (!NativeMethods.IsWorkerW(workerW) ||
+                    if (!NativeMethods.IsUsableWorkerW(workerW) ||
                         !NativeMethods.HasParent(Handle, workerW) ||
                         !NativeMethods.ScreenToClient(workerW, ref p2))
                     {
@@ -1366,7 +1370,9 @@ public class MainForm : Form
     /// </summary>
     private void ReconcileAttachedGeometry()
     {
-        if (reparentInProgress || !attachedToDesktop || !NativeMethods.IsWindow(attachedWorkerW))
+        if (reparentInProgress || !attachedToDesktop ||
+            !NativeMethods.IsUsableWorkerW(attachedWorkerW) ||
+            !NativeMethods.HasParent(Handle, attachedWorkerW))
             return;
 
         var target = maximizedBeforeAttach
@@ -1407,16 +1413,17 @@ public class MainForm : Form
     /// but floats at stale WorkerW-relative coordinates, so it appears to vanish. Detect the
     /// orphaning and re-attach to the fresh WorkerW. Runs from the 100 ms poll, throttled.
     ///
-    /// The orphaning signal is the DESTRUCTION of the WorkerW we attached to
-    /// (`IsWindow(attachedWorkerW)`), NOT `GetParent(Handle)`: a WinForms window keeps its
-    /// top-level style after SetParent, so GetParent returns 0 even while correctly parented
-    /// — checking it would re-attach every tick and flicker the WebView white.
+    /// A host can also survive but become hidden. Verify its class, visibility
+    /// and actual native parent relationship; handle validity alone is not
+    /// sufficient. Never interpret GetParent's owner result as native ancestry.
     /// </summary>
     private void EnsureDesktopAttachment()
     {
-        if (!settings.BehindDesktopIcons || !isClickThrough)
+        if (!settings.BehindDesktopIcons || !isClickThrough ||
+            pendingInteractiveDetach || pendingWallpaperDetach ||
+            IsDisposed || Disposing || !IsHandleCreated)
             return;
-        if (attachedToDesktop && NativeMethods.IsWorkerW(attachedWorkerW) &&
+        if (attachedToDesktop && NativeMethods.IsUsableWorkerW(attachedWorkerW) &&
             NativeMethods.HasParent(Handle, attachedWorkerW))
         {
             ReconcileAttachedGeometry();
@@ -1430,8 +1437,14 @@ public class MainForm : Form
 
         if (attachedToDesktop)
         {
-            // The parent may disappear before the frozen attach callback ran.
-            // Always thaw even if no replacement WorkerW can be discovered.
+            // The host may have been destroyed, hidden or replaced. Record
+            // the reason locally; preserve click-through and the geometry
+            // snapshot until native detachment is verified.
+            string reason = !NativeMethods.IsWorkerW(attachedWorkerW)
+                ? "host invalid" : !NativeMethods.HasParent(Handle, attachedWorkerW)
+                    ? "parent changed" : "host hidden";
+            System.Diagnostics.Debug.WriteLine($"WorkerW recovery: {reason}");
+            // Always thaw even if no replacement host can be discovered.
             try
             {
                 if (!NativeMethods.TrySetParent(Handle, IntPtr.Zero, out int nativeError))
@@ -1452,6 +1465,11 @@ public class MainForm : Form
             {
                 CancelReparentTransition();
             }
+
+            // Restore visibility immediately while async discovery runs.
+            // A verified top-level HWND belongs above the shell's desktop
+            // layer, never at absolute HWND_BOTTOM or permanent TOPMOST.
+            NativeMethods.PlacePassiveAboveDesktop(Handle);
         }
         else if (desktopStateSnapshotValid)
         {
