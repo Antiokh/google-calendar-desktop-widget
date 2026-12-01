@@ -140,3 +140,19 @@ The Win-x64 download keeps **one native `WebView2Loader.dll`** alongside `Calend
 - In ordinary click-through mode, put the widget immediately **above the topmost visible desktop Progman/WorkerW** and beneath ordinary application windows; do not blindly send it to the absolute bottom. The one-second watchdog only corrects the actual case where Explorer has placed it **below** the desktop.
 - In **Behind desktop icons** mode, WorkerW's *native parenting* determines the layer; this top-level placement applies only while discovering WorkerW or after verified detachment. `WM_WINDOWPOSCHANGING` no longer overrides the native `SWP_NOZORDER` requested during reparenting, opacity changes and DPI recovery.
 - Regression on Windows: give the calendar foreground focus; toggle interactive → passive → interactive → passive rapidly from the tray. With Behind desktop icons **off** the calendar should remain visible above desktop without intercepting clicks; with it **on**, it should be visible behind desktop icons when attached (and remain visible during WorkerW discovery). Repeat after Win+D and with a second foreground application. Confirm that the explicit **disable Stay visible on Show Desktop** action still intentionally hides the interactive calendar.
+
+
+### Hidden WorkerW recovery (2026-12-01)
+
+A wallpaper host may retain its HWND and class but lose visibility during Explorer transitions. The watchdog must not consider such a host healthy. Discovery, UI-thread attachment and delayed positioning reject hidden WorkerW candidates; the modern Progman-child layout searches multiple siblings. A failed native detach retains the current attachment state and retries using the existing bounded backoff. A successful detach restores the saved screen-space geometry and passive top-level Z-order before asynchronous discovery. The desired wallpaper preference is unchanged. No telemetry or new network requests are introduced. The visibility check covers the native visibility styles, not actual occlusion.
+
+Manual Windows acceptance (not yet executed):
+
+- [ ] Hide a live attached WorkerW in an isolated test VM without destroying its HWND. Verify the calendar returns to a visible passive fallback after the watchdog, stays click-through, and does not cover the foreground app.
+- [ ] Keep all wallpaper hosts hidden/unavailable across retry attempts; verify responsiveness, bounded retries, unchanged desired wallpaper setting, and no continuous redraw or reparent loop. Reveal an appropriate host and verify reattachment.
+- [ ] On Windows 11 with multiple Progman WorkerW children, hide the first candidate while another appropriate host remains visible; verify discovery does not select a hidden host. Repeat on the classic Explorer layout.
+- [ ] Hide the selected host between discovery and UI-thread attachment, and between SetParent and deferred geometry processing; verify stale work is rejected and the watchdog recovers.
+- [ ] Inject detach failure; verify attachment state is not cleared until GA_PARENT confirms the new parent. Exercise interactive and wallpaper-disable requests during recovery and ensure discovery cannot override them.
+- [ ] Repeat monitor disconnect/reconnect, mixed DPI, maximized/normal restore, Explorer restart, Win+D and reverse Win+D. Confirm no accidental HWND_TOP promotion when the desktop has no predecessor.
+
+Related observation: upstream Dayvu 1.6.1 release notes report hidden WorkerW hosts (2026-11-30). The changes here extend this fork's existing verified native-parent, asynchronous discovery and bounded retry design; runtime behavior still needs Windows acceptance. This is a fix to the existing AGPL fork, not a new independently licensed product.

@@ -186,8 +186,9 @@ internal static class NativeMethods
         IntPtr beforeDesktop = GetWindow(desktop, GW_HWNDPREV);
         if (beforeDesktop == hwnd)
             return true; // already exactly above the desktop layer
-        if (beforeDesktop != IntPtr.Zero && IsTopmost(beforeDesktop))
-            return false; // do not accidentally promote into the topmost band
+        // A null predecessor means HWND_TOP, not a safe desktop-relative anchor.
+        if (beforeDesktop == IntPtr.Zero || IsTopmost(beforeDesktop))
+            return false; // preserve the existing order rather than promote above apps
 
         return SetWindowPos(hwnd, beforeDesktop, 0, 0, 0, 0,
             SWP_NOSIZE_NOMOVE_NOACTIVATE);
@@ -296,6 +297,14 @@ internal static class NativeMethods
         return sb.ToString() == "WorkerW";
     }
 
+    /// <summary>
+    /// A live shell HWND is not necessarily a usable wallpaper host:
+    /// Explorer can hide it without destroying it. IsWindowVisible checks
+    /// the window/ancestor visibility styles, not actual screen occlusion.
+    /// </summary>
+    public static bool IsUsableWorkerW(IntPtr hwnd) =>
+        IsWorkerW(hwnd) && IsWindowVisible(hwnd);
+
     public const int WM_SETREDRAW = 0x000B;
     public const int WM_DISPLAYCHANGE = 0x007E;
 
@@ -347,16 +356,30 @@ internal static class NativeMethods
                 if (FindWindowExW(top, IntPtr.Zero, "SHELLDLL_DefView", null) != IntPtr.Zero)
                 {
                     IntPtr sibling = FindWindowExW(IntPtr.Zero, top, "WorkerW", null);
-                    if (sibling != IntPtr.Zero)
+                    if (IsUsableWorkerW(sibling))
+                    {
                         workerW = sibling;
+                        return false;
+                    }
                 }
                 return true;
             }, IntPtr.Zero);
 
-            if (workerW == IntPtr.Zero)
-                workerW = FindWindowExW(progman, IntPtr.Zero, "WorkerW", null);  // Win11 24H2 layout
-            if (workerW != IntPtr.Zero)
+            if (IsUsableWorkerW(workerW))
                 return workerW;
+
+            // The modern Explorer layout can contain several WorkerW children.
+            // Walk siblings within Progman instead of assuming the first is usable.
+            IntPtr after = IntPtr.Zero;
+            for (int childIndex = 0; childIndex < 64; childIndex++)
+            {
+                IntPtr candidate = FindWindowExW(progman, after, "WorkerW", null);
+                if (candidate == IntPtr.Zero || candidate == after)
+                    break;
+                if (IsUsableWorkerW(candidate))
+                    return candidate;
+                after = candidate;
+            }
             Thread.Sleep(50);
         }
         return IntPtr.Zero;
